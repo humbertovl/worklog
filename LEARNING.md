@@ -223,3 +223,136 @@ month 1, day 2, hour 3 (15), minute 4, second 5, year 6.
 4. Write a method `func (s *Store) ProfileByID(id int) (Profile, bool)` that
    returns the profile and `true`, or an empty `Profile{}` and `false` if not
    found. This "value, ok" pattern is very common in Go.
+
+---
+
+## Step 3 — Saving data in SQLite
+
+**Files:** `store.go` (new: the database code), `seed.go` (new: sample data),
+`store_test.go` (new: tests), `models.go`, `handlers.go`, `main.go`
+(updated), `go.mod` / `go.sum` (the SQLite driver)
+
+### Run it
+```bash
+go run .              # starts with an empty database in ./worklog.db
+go run . -seed        # adds the sample data, but only if the database is empty
+go run . -help        # list all options
+go run . -db other.db -addr :9000
+go test ./...         # run the tests
+```
+Stop the server and start it again: your data is still there. To start
+over, delete `worklog.db`. It's in `.gitignore`, so your real work log
+never ends up on GitHub.
+
+### Adding a package: `go get`, `go.mod`, `go.sum`
+```bash
+go get modernc.org/sqlite@v1.36.1
+```
+- `go.mod` now has `require modernc.org/sqlite v1.36.1`, like a pinned line
+  in `requirements.txt`.
+- `go.sum` stores checksums of every downloaded package so nobody can swap
+  them out. Commit it, but never edit it by hand.
+- `go mod tidy` adds what's missing and removes what's unused.
+- **Why v1.36.1 and not the latest?** Newer versions require Go 1.24+, and
+  your work computer might have Go 1.22. If you upgrade Go later, you can run
+  `go get modernc.org/sqlite@latest`.
+- Packages are downloaded once to a shared cache (`go env GOMODCACHE`). There
+  are no virtualenvs and no `node_modules` folder.
+
+### Blank imports
+```go
+import _ "modernc.org/sqlite"
+```
+We never write `sqlite.Something`. Importing the package registers the
+`"sqlite"` driver, and from then on we only use the standard
+`database/sql`. The `_` tells Go "yes, I'm importing this on purpose without
+using its name" (an unused import is normally a compile error).
+
+### database/sql in four calls
+
+| What | Go | Python sqlite3 |
+|---|---|---|
+| Open | `db, err := sql.Open("sqlite", path)` | `con = sqlite3.connect(path)` |
+| Change data | `res, err := db.Exec("INSERT ... VALUES (?)", name)` | `con.execute(...)` |
+| One row | `db.QueryRow("SELECT COUNT(*) ...").Scan(&n)` | `con.execute(...).fetchone()` |
+| Many rows | `rows, err := db.Query(...)` + `for rows.Next() { rows.Scan(...) }` | `for row in con.execute(...):` |
+
+- **Always use `?` placeholders**, never `fmt.Sprintf` or `+` to put values
+  into SQL. Placeholders prevent SQL injection.
+- `Scan(&e.ID, &e.Name)` takes **pointers** (`&`) so it can fill in your
+  variables. That's the second use of `&` after step 2.
+- No `commit()` needed: unlike Python's `sqlite3`, each `Exec` is saved right
+  away. (Transactions, for saving several changes as one, come later if we
+  need them.)
+
+### Error handling gets real
+In step 2, `store.Entries(0)` couldn't fail. Now it reads from disk, so it
+returns `([]Entry, error)` and every caller checks:
+```go
+entries, err := a.store.Entries(selected)
+if err != nil {
+    serverError(w, err)
+    return
+}
+```
+**Wrapping errors** adds context as the error travels up:
+```go
+return nil, fmt.Errorf("list entries: %w", err)
+// final message: "list entries: no such table: entries"
+```
+`%w` keeps the original error inside, so code further up can still ask
+"was it error X?". You'll see `errors.Is` later.
+
+When a function returns `(Profile, error)` and fails, it still has to return
+*something* as the first value. The convention is the zero value,
+`Profile{}`, and callers never use it when `err != nil`.
+
+### `defer`: cleanup that always runs
+```go
+rows, err := s.db.Query(...)
+if err != nil { return nil, err }
+defer rows.Close()   // runs when the function returns, whichever return it is
+```
+This works like Python's `with` block or `try/finally`. Put the `defer` right
+after the line that opened the thing, so you can't forget it.
+
+### Explicit type conversions
+```go
+id, _ := res.LastInsertId()   // id is an int64
+Profile{ID: int(id)}          // convert by hand: Go never converts numbers for you
+```
+
+### Command-line flags (the `flag` package)
+```go
+seed := flag.Bool("seed", false, "add sample data if the database is empty")
+flag.Parse()
+if *seed { ... }   // *seed = "the value this pointer points to"
+```
+This is like Python's `argparse`, and `-help` comes for free.
+`flag.Bool` returns a **pointer** (`*bool`), so you read the value with `*seed`.
+
+### Tests (`go test`)
+Go has testing built in:
+- Test files end in `_test.go`. Test functions are named `TestXxx(t *testing.T)`.
+- `t.Errorf(...)` marks the test as failed and keeps going. `t.Fatalf(...)`
+  marks it as failed and stops it.
+- `t.TempDir()` gives you a folder that's deleted after the test, so each test
+  gets a fresh database.
+- `go test ./...` runs every test. `go test -v ./...` shows each test name.
+- `go test -run Duplicate ./...` runs only the tests whose name matches.
+
+Our tests check things that are easy to break without noticing: the sort
+order, the per-person filter, that a missing profile is **rejected** (SQLite
+has foreign keys **off** by default, so we turn them on with
+`_pragma=foreign_keys(1)`), and that data survives a restart.
+
+### Try it yourself (optional)
+1. Look inside the database. `sqlite3 worklog.db "SELECT * FROM entries"`
+   works if you have the `sqlite3` tool. Otherwise, Python works:
+   `python -c "import sqlite3; print(sqlite3.connect('worklog.db').execute('select * from entries').fetchall())"`
+2. Break a test on purpose (change `want 3` to `want 4`), run `go test ./...`,
+   and read the output. Then change it back.
+3. Write `func (s *Store) DeleteEntry(id int) error` and a test for it. You'll
+   need it in step 4 anyway. Hint: `db.Exec("DELETE FROM entries WHERE id = ?", id)`.
+4. Remove the `_pragma=foreign_keys(1)` part, run the tests, and see which one
+   fails and why. Then put it back.
