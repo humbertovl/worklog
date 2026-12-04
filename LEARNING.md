@@ -572,7 +572,7 @@ for {
 ### Things Excel does that the code handles
 | Excel does | We handle it in `parseImport` |
 |---|---|
-| Starts UTF-8 files with an invisible **BOM** (`﻿`) | `strings.TrimPrefix(text, "﻿")` |
+| Starts UTF-8 files with an invisible **BOM** (`\uFEFF`) | `strings.TrimPrefix(text, "\uFEFF")` |
 | Uses `;` in countries with a decimal comma | `detectDelimiter` counts `\t`, `;` and `,` in line 1 |
 | Copy-paste gives **tab**-separated text | same `detectDelimiter` |
 | Writes dates in your regional format | the user picks the format, and Go layouts `2/1/2006` accept `3/9/2026` and `03/09/2026` |
