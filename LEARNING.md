@@ -356,3 +356,170 @@ has foreign keys **off** by default, so we turn them on with
    need it in step 4 anyway. Hint: `db.Exec("DELETE FROM entries WHERE id = ?", id)`.
 4. Remove the `_pragma=foreign_keys(1)` part, run the tests, and see which one
    fails and why. Then put it back.
+
+---
+
+## Step 4 — Add, edit and delete with HTMX
+
+**Files:** `forms.go` (new: reading and checking forms), `handlers.go`
+(rewritten), `store.go` (new methods), `templates/layout.html`,
+`templates/entries.html`, `templates/profiles.html` (new),
+`templates/index.html` (updated), `static/` (new: HTMX, Pico.css, app.css),
+`handlers_test.go` (new)
+
+### Run it
+```bash
+go run .
+```
+1. Go to **People** and add yourself and your team.
+2. Go back to **Entries** and add work. After each add, the form keeps the
+   date, person and category and clears the rest, so logging several things
+   from one day is quick.
+3. Use **Edit** on a row to change it in place, and **Save** or **Cancel**.
+4. Use **Delete** to remove an entry (it asks first).
+5. People who still have entries can't be deleted, so no logged work is lost.
+
+**Note:** if you ran step 3 with `-seed`, that sample data
+is still in `worklog.db`. Delete the file to start clean with your real data.
+
+### How HTMX works
+Normally, submitting a form reloads the whole page. With HTMX you add
+attributes to normal HTML, and only **part** of the page is replaced:
+```html
+<button hx-delete="/entries/5" hx-target="#entry-table" hx-swap="outerHTML"
+        hx-confirm="Delete this entry?">Delete</button>
+```
+1. When clicked, HTMX sends `DELETE /entries/5`.
+2. The Go handler deletes the entry and answers with **just the table's HTML**.
+3. HTMX puts that HTML where `#entry-table` was.
+
+The server still renders all the HTML; there's no JSON and no JavaScript
+code of our own. That's why it fits Go's `html/template` so well.
+
+| Attribute | Meaning |
+|---|---|
+| `hx-get`, `hx-post`, `hx-put`, `hx-delete` | send this kind of request to the URL |
+| `hx-target="#id"` / `"closest tr"` | which element to replace (default: the element itself) |
+| `hx-swap="outerHTML"` | replace the whole element (default `innerHTML` replaces only its inside) |
+| `hx-include="closest tr"` | also send the inputs in that element (rows can't contain a `<form>`) |
+| `hx-confirm="..."` | ask before sending |
+| `hx-swap-oob="true"` | in a **response**: also replace the page element with the same id |
+
+Two server-side tricks used here:
+- **Out-of-band swap:** after adding an entry, the response is a fresh form
+  **plus** the table marked `hx-swap-oob="true"`, so one request updates two
+  places.
+- **Response headers:** when an edit is invalid, the handler sets
+  `HX-Retarget: #entry-row-5`, so HTMX puts the error into that row instead
+  of replacing the whole table.
+
+### HTTP methods and status codes
+- `GET` reads, `POST` creates, `PUT` updates, `DELETE` deletes. Routes like
+  `"PUT /entries/{id}"` pick the handler by method **and** path.
+- `200 OK`: it worked. `422 Unprocessable Entity`: the form has mistakes.
+  `404 Not Found`, `400 Bad Request`, `500 Internal Server Error`.
+- HTMX ignores 4xx/5xx answers by default. The `htmx-config` line in
+  `layout.html` tells it to show 422 answers (the form with error messages).
+
+### Validation: strings in, Entry out (`forms.go`)
+The browser always sends text. `readEntryForm` collects it as strings, and
+`validate` converts and checks it:
+```go
+form := readEntryForm(r)
+entry, valid := form.validate(names)
+if !valid {
+    // show the form again, with form.Errors and what they typed
+}
+```
+- Keeping the raw strings means the user's input survives a mistake.
+- **Never trust the browser.** `required` and `min="0.25"` in the HTML are
+  only conveniences, because anyone can send any request. The server checks
+  everything again.
+- **The NaN trap:** `strconv.ParseFloat("NaN", 64)` works, and every
+  comparison with NaN is false. So `if h <= 0 || h > 24 { error }` lets NaN
+  through, but `if !(h > 0 && h <= 24) { error }` catches it. There's a test
+  for it.
+
+### Sentinel errors and `errors.Is`
+```go
+var ErrNotFound = errors.New("not found")   // in store.go
+
+err := a.store.DeleteProfile(id)
+switch {
+case errors.Is(err, ErrProfileHasEntries):   // like `except ProfileHasEntries:`
+    // show a friendly message
+case err != nil:
+    serverError(w, err)
+}
+```
+`errors.Is` also finds the error when it has been wrapped with `%w`:
+`fmt.Errorf("%w (%d)", ErrProfileHasEntries, n)` is still
+`ErrProfileHasEntries`, with extra detail in the message.
+
+### Interfaces
+```go
+type scanner interface {
+    Scan(dest ...any) error
+}
+func scanEntry(row scanner) (Entry, error) { ... }
+```
+An interface is a list of methods. **Any** type that has those methods can be
+used as one, without saying so anywhere. `*sql.Row` and `*sql.Rows` both have
+`Scan`, so `scanEntry` works for one row (`GetEntry`) and many (`Entries`).
+You've already used interfaces without knowing it: `http.ResponseWriter` and
+`error` are interfaces too.
+
+### Struct embedding
+```go
+type entryRow struct {
+    Entry              // no field name: embedded
+    ProfileName string
+}
+row.Hours              // works: Entry's fields are "promoted"
+```
+This is Go's alternative to inheritance: an `entryRow` **has** an `Entry`,
+and you can use its fields directly.
+
+### Smaller things you'll spot
+- **The "comma ok" idiom:** `name, ok := names[id]`. `ok` is false if the key
+  isn't in the map.
+- **`switch` with no value** is a tidier `if / else if` chain.
+- **Anonymous structs:** `struct{ Form formView; Table tableView }{f, t}` is a
+  one-off type, used to pass two things to one template.
+- **Named results:** `func filterParam(...) (filter int, ok bool)` names what
+  is returned, as documentation.
+- **`bytes.Buffer`:** `render` writes the template into memory first, so a
+  template error can't send half a page.
+- **`http.NewServeMux()`** is the app's own router instead of the global one,
+  which keeps tests independent.
+- **Template functions:** `template.FuncMap{"hours": formatHours}` lets
+  templates call `{{hours .Hours}}`.
+
+### Testing handlers with `httptest`
+```go
+req := httptest.NewRequest("POST", "/entries", body)
+rec := httptest.NewRecorder()
+a.routes().ServeHTTP(rec, req)
+// rec.Code is the status, rec.Body.String() is the HTML
+```
+There's no server and no browser; the handler runs directly. `TestCreateEntry`
+is a **table-driven test**: a slice of cases, each run with `t.Run`. It's
+the most common test style in Go. Run one case with
+`go test -run 'TestCreateEntry/bad_hours' -v ./...`.
+
+### Why `static/` has its own copy of HTMX and Pico
+The page loads `/static/htmx-2.0.11.min.js` from our own server instead of a
+CDN, so it works on networks that block CDNs, and offline. The files were
+downloaded from npm's registry and checked against their published
+checksums. The version is in the file name, so it's clear what you have.
+
+### Try it yourself (optional)
+1. Add a validation rule: the date can't be more than 7 days in the future.
+   (Hint: `time.Now().AddDate(0, 0, 7)` and `date.After(...)`.) Add a case for
+   it to the table in `TestCreateEntry`.
+2. Show the day of the week next to each date in the table
+   (`"Mon 2006-01-02"`).
+3. Make the description cell show at most 80 characters. Write a template
+   function `truncate` and register it in the `FuncMap`.
+4. In your browser's developer tools (F12 → Network tab), click **Edit**, then
+   **Save**, and look at the requests HTMX sends and the HTML that comes back.
