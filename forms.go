@@ -79,17 +79,9 @@ func (f *entryForm) validate(profileNames map[int]string) (Entry, bool) {
 	}
 	e.Date = date
 
-	// Accept "1,5" as well as "1.5", for keyboards that use a decimal comma.
-	hours, err := strconv.ParseFloat(strings.Replace(f.Hours, ",", ".", 1), 64)
-	// A switch with no value works like a chain of if / else if.
-	switch {
-	case err != nil:
-		f.Errors = append(f.Errors, "Hours must be a number, like 1.5.")
-	// Written as !(a && b) on purpose: ParseFloat also accepts "NaN", and
-	// every comparison with NaN is false, so "hours <= 0 || hours > 24"
-	// would let NaN through. This way, NaN fails the check.
-	case !(hours > 0 && hours <= 24):
-		f.Errors = append(f.Errors, "Hours must be more than 0 and at most 24.")
+	hours, problem := parseHours(f.Hours)
+	if problem != "" {
+		f.Errors = append(f.Errors, problem)
 	}
 	e.Hours = hours
 
@@ -98,6 +90,25 @@ func (f *entryForm) validate(profileNames map[int]string) (Entry, bool) {
 	}
 
 	return e, len(f.Errors) == 0
+}
+
+// parseHours turns text like "1.5" or "1,5" into a number of hours.
+// It returns a message for the user if the text isn't valid, or "" if it is.
+// Step 5 moved this out of validate() so the CSV import can use it too.
+func parseHours(s string) (float64, string) {
+	// Accept "1,5" as well as "1.5", for keyboards that use a decimal comma.
+	hours, err := strconv.ParseFloat(strings.Replace(strings.TrimSpace(s), ",", ".", 1), 64)
+	// A switch with no value works like a chain of if / else if.
+	switch {
+	case err != nil:
+		return 0, "Hours must be a number, like 1.5."
+	// Written as !(a && b) on purpose: ParseFloat also accepts "NaN", and
+	// every comparison with NaN is false, so "hours <= 0 || hours > 24"
+	// would let NaN through. This way, NaN fails the check.
+	case !(hours > 0 && hours <= 24):
+		return 0, "Hours must be more than 0 and at most 24."
+	}
+	return hours, ""
 }
 
 // formatHours shows 1.5 as "1.5" and 2 as "2" (not "2.000000").
