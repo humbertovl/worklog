@@ -1,0 +1,137 @@
+{{template "header" "Import"}}
+
+<h1>Import entries</h1>
+<p>
+  Load many entries at once, for example the past 3 months you collected
+  from your calendar, emails and chats. The file is <strong>checked first</strong>
+  and nothing is saved until you press <em>Confirm import</em>.
+</p>
+
+<details>
+  <summary>What should the file look like?</summary>
+  <p>The first line names the columns. Their order doesn't matter, and
+     Spanish names work too (fecha, persona, horas, categoría, descripción):</p>
+  <pre><code>date,person,hours,category,description
+2026-09-01,Humberto,1,Meeting,Sprint planning
+2026-09-01,Humberto,5.5,Development,Invoice export</code></pre>
+  <ul>
+    <li><strong>category</strong> is optional; the other columns are required.</li>
+    <li>Separators <code>,</code> or <code>;</code> both work, and so do hours
+        with a decimal comma (<code>1,5</code>).</li>
+    <li>People are matched by name (upper/lower case doesn't matter). New
+        names become new people.</li>
+    <li>Entries that are already saved (same person, date, hours and
+        description) are skipped, so importing a file twice is safe.</li>
+    <li>From Excel: <em>Save As → CSV UTF-8</em>, or select the cells
+        (including the header row), copy, and paste them below.</li>
+  </ul>
+  <p><a href="/import/example.csv">Download an example file</a></p>
+</details>
+
+{{/* hx-encoding="multipart/form-data" is needed to send a file. */}}
+<form hx-post="/import" hx-encoding="multipart/form-data"
+      hx-target="#import-result" hx-swap="outerHTML"
+      hx-disabled-elt="find button">
+  <label>CSV file
+    <input type="file" name="file" accept=".csv,.txt,text/csv">
+  </label>
+  <label>…or paste rows here
+    <textarea name="csv" rows="6" placeholder="date,person,hours,category,description"></textarea>
+  </label>
+  <label>Date format in the file
+    <select name="date_format">
+      {{range .DateFormats}}
+        <option value="{{.Layout}}" {{if eq .Layout $.DateLayout}}selected{{end}}>{{.Label}}</option>
+      {{end}}
+    </select>
+  </label>
+  <button type="submit">Check file</button>
+</form>
+
+{{template "import-result" .}}
+
+{{template "footer"}}
+
+{{/* ---- The result area. Data: importView ---- */}}
+{{define "import-result"}}
+<div id="import-result">
+  {{if .Problems}}
+    <article>
+      <header><strong>Nothing was imported.</strong> Fix these and check again:</header>
+      <table>
+        <thead><tr><th>Line</th><th>Problem</th></tr></thead>
+        <tbody>
+          {{range .Problems}}
+            <tr><td>{{if .Line}}{{.Line}}{{else}}–{{end}}</td><td>{{.Message}}</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </article>
+
+  {{else if .Done}}
+    <article>
+      <header><strong>Import finished.</strong></header>
+      <p>
+        Imported {{.Result.Imported}} entries ({{hours .Result.TotalHours}} hours).
+        {{if .Result.Skipped}}Skipped {{.Result.Skipped}} that were already saved.{{end}}
+      </p>
+      {{if .Result.NewPeople}}
+        <p>New people added:
+          {{range $i, $name := .Result.NewPeople}}{{if $i}}, {{end}}<strong>{{$name}}</strong>{{end}}
+        </p>
+      {{end}}
+      <a href="/" role="button">See entries</a>
+    </article>
+
+  {{else if .RowCount}}
+    <article>
+      <header><strong>The file looks good.</strong> Nothing is saved yet.</header>
+      <ul>
+        <li>{{.Result.Imported}} new entries, {{hours .Result.TotalHours}} hours</li>
+        {{if .Result.Skipped}}<li>{{.Result.Skipped}} already saved, will be skipped</li>{{end}}
+      </ul>
+      {{template "new-people" .Result.NewPeople}}
+
+      <table class="striped">
+        <thead>
+          <tr><th>Line</th><th>Date</th><th>Person</th><th>Hours</th><th>Category</th><th>Description</th></tr>
+        </thead>
+        <tbody>
+          {{range .Preview}}
+            <tr>
+              <td>{{.Line}}</td>
+              <td>{{.Date.Format "2006-01-02"}}</td>
+              <td>{{.Person}}</td>
+              <td>{{hours .Hours}}</td>
+              <td>{{.Category}}</td>
+              <td>{{.Description}}</td>
+            </tr>
+          {{end}}
+        </tbody>
+      </table>
+      {{if gt .RowCount (len .Preview)}}<p>…and {{.RowCount}} rows in total.</p>{{end}}
+
+      {{/* Sends the same text again, this time with confirm=1. */}}
+      <form hx-post="/import" hx-target="#import-result" hx-swap="outerHTML" hx-disabled-elt="find button">
+        <input type="hidden" name="date_format" value="{{.DateLayout}}">
+        <input type="hidden" name="confirm" value="1">
+        <textarea name="csv" hidden>{{.CSV}}</textarea>
+        {{if .Result.Imported}}
+          <button type="submit">Confirm import</button>
+        {{else}}
+          <button type="submit" disabled>Nothing new to import</button>
+        {{end}}
+      </form>
+    </article>
+  {{end}}
+</div>
+{{end}}
+
+{{/* ---- "New people: Ana, Luis". Data: []string ---- */}}
+{{define "new-people"}}
+  {{if .}}
+    <p>New people that will be added:
+      {{range $i, $name := .}}{{if $i}}, {{end}}<strong>{{$name}}</strong>{{end}}
+    </p>
+  {{end}}
+{{end}}

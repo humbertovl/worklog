@@ -523,3 +523,129 @@ checksums. The version is in the file name, so it's clear what you have.
    function `truncate` and register it in the `FuncMap`.
 4. In your browser's developer tools (F12 → Network tab), click **Edit**, then
    **Save**, and look at the requests HTMX sends and the HTML that comes back.
+
+---
+
+## Step 5 — CSV import for the backfill
+
+**Files:** `importcsv.go` (new: reading and checking the CSV),
+`store.go` (`ImportEntries`), `handlers.go` (import handlers),
+`forms.go` (`parseHours` moved out so both forms and import use it),
+`templates/import.html` (new), `importcsv_test.go` (new)
+
+### Use it
+1. Put your 3 months in Excel with a header row:
+   `date | person | hours | category | description`. Spanish column names
+   work too.
+2. In Excel use **Save As → CSV UTF-8**, or select the cells (header
+   included) and copy them.
+3. Open **Import**, choose the file (or paste the cells), pick the date
+   format Excel used, and click **Check file**.
+4. Read the preview: number of entries, hours, new people, rows already
+   saved. If something's wrong you get line numbers, and **nothing** is saved.
+5. Click **Confirm import**.
+
+Importing the same file again is safe: rows already saved are skipped. You
+can download an example file from the page (**What should the file look
+like?**).
+
+### `encoding/csv`
+```go
+reader := csv.NewReader(strings.NewReader(text))
+reader.Comma = ';'          // a rune (one character), not a string
+reader.FieldsPerRecord = -1 // allow lines with more or fewer fields
+for {
+    record, err := reader.Read()     // record is a []string
+    if errors.Is(err, io.EOF) {
+        break                        // end of the file
+    }
+    ...
+}
+```
+- `io.EOF` ("end of file") is how Go readers say "no more data". It's an
+  error value, but an expected one. Python's `for row in reader:` hides it.
+- `reader.FieldPos(0)` gives the line number of the record just read, for
+  error messages.
+- **Writing** CSV: `csv.NewWriter(w).WriteAll(rows)`. It quotes fields with
+  commas or quotes for you (see `/import/example.csv`).
+
+### Things Excel does that the code handles
+| Excel does | We handle it in `parseImport` |
+|---|---|
+| Starts UTF-8 files with an invisible **BOM** (`﻿`) | `strings.TrimPrefix(text, "﻿")` |
+| Uses `;` in countries with a decimal comma | `detectDelimiter` counts `\t`, `;` and `,` in line 1 |
+| Copy-paste gives **tab**-separated text | same `detectDelimiter` |
+| Writes dates in your regional format | the user picks the format, and Go layouts `2/1/2006` accept `3/9/2026` and `03/09/2026` |
+| Adds empty `;;;;` lines at the end | `isBlank` skips them |
+| Writes hours as `1,5` | `parseHours` (shared with the form) |
+
+### Transactions: all or nothing
+```go
+tx, err := s.db.Begin()
+if err != nil { return result, err }
+defer tx.Rollback()        // undo everything... unless we Commit first
+
+tx.Exec("INSERT ...")      // use tx, not s.db, inside the transaction
+tx.Exec("INSERT ...")
+
+return result, tx.Commit() // save everything at once
+```
+- If anything fails halfway, the early `return` triggers the deferred
+  `Rollback` and the database is as it was. No half imports.
+- After a successful `Commit`, `Rollback` does nothing, so `defer
+  tx.Rollback()` right after `Begin` is the standard Go pattern.
+- **The preview trick:** with `dryRun=true`, `ImportEntries` does all the
+  inserts and then returns without committing, so they're rolled back. The
+  preview counts (new people, skipped rows) come from the exact same code as
+  the real import, so they can't disagree.
+- Python's `sqlite3` uses `with con:` for the same idea.
+
+### `errors.As`: checking an error's type
+```go
+var parseErr *csv.ParseError
+if errors.As(err, &parseErr) {
+    // it IS a CSV parse error, and parseErr.Line is available
+}
+```
+- `errors.Is(err, ErrNotFound)` asks: is it **this exact error value**?
+- `errors.As(err, &target)` asks: is it **this type of error**? If so, it
+  fills in `target` so you can read its fields.
+- Python equivalent: `except csv.Error as parse_err:`.
+
+### Uploads
+```go
+r.Body = http.MaxBytesReader(w, r.Body, 5<<20) // refuse more than 5 MB
+r.ParseMultipartForm(5 << 20)
+file, _, err := r.FormFile("file")             // a multipart.File
+data, err := io.ReadAll(file)                  // []byte
+text := string(data)                           // []byte -> string
+```
+- File uploads use **multipart** encoding. In HTMX you set
+  `hx-encoding="multipart/form-data"` on the form.
+- `5 << 20` is a **bit shift**: 5 × 2²⁰ = 5 MB. It's a common way to write
+  sizes in Go.
+- `io.Reader` is the interface behind files, uploads, network connections
+  and `strings.NewReader`. Anything that has `Read` works with `io.ReadAll`,
+  `csv.NewReader` and so on.
+
+### Smaller things you'll spot
+- **Slice expressions:** `rows[:10]` is the first 10 items, like Python.
+  Unlike Python, it **panics** if the slice is shorter, which is why the code
+  uses `rows[:min(len(rows), 10)]`. `min` is built in since Go 1.21.
+- **`strings.Cut(s, "\n")`** splits at the first separator:
+  `before, after, found`.
+- **Runes:** `';'` (single quotes) is a `rune`, one Unicode character.
+  `";"` (double quotes) is a `string`.
+- **Package-level `var`s** like `columnAliases` and `importDateFormats` are
+  set up once when the program starts. Treat them as read-only.
+- **`hx-disabled-elt="find button"`** disables the button while the request
+  runs, so a double click doesn't send twice.
+
+### Try it yourself (optional)
+1. Export a week from your calendar or write it in Excel, import it, then
+   import the same file again and watch the "already saved" count.
+2. Add a `"tiempo"` alias for hours in `columnAliases`, and a test line for it.
+3. Add a check that refuses dates in the future (useful for the backfill).
+   Where should it go: `parseImport` or `ImportEntries`? Why?
+4. Read `TestImportEntries` and explain to yourself why the preview and the
+   real import give the same numbers.

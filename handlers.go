@@ -8,9 +8,11 @@ package main
 
 import (
 	"bytes"
+	"encoding/csv"
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"log"
 	"net/http"
 	"strconv"
@@ -64,6 +66,10 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("POST /profiles", a.createProfile)
 	mux.HandleFunc("PUT /profiles/{id}", a.renameProfile)
 	mux.HandleFunc("DELETE /profiles/{id}", a.deleteProfile)
+
+	mux.HandleFunc("GET /import", a.importPage)
+	mux.HandleFunc("POST /import", a.importCSV)
+	mux.HandleFunc("GET /import/example.csv", a.importExample)
 
 	return mux
 }
@@ -514,5 +520,140 @@ func (a *app) deleteProfile(w http.ResponseWriter, r *http.Request) {
 		serverError(w, err)
 	default:
 		a.renderProfiles(w, "", "")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Import (step 5)
+// ---------------------------------------------------------------------------
+
+// maxUploadBytes limits uploads to 5 MB, far more than 9 months of work.
+// 5 << 20 is 5 * 2^20 (bit shifting), a common way to write megabytes.
+const maxUploadBytes = 5 << 20
+
+// importView is the data for the import page and its result section.
+type importView struct {
+	DateFormats []dateFormat
+	DateLayout  string // the chosen format, kept between requests
+
+	// Filled after the user submits:
+	Problems []importProblem
+	Preview  []ImportRow // the first rows, to show what was understood
+	RowCount int
+	Result   ImportResult
+	Done     bool   // true = imported; false = only checked (preview)
+	CSV      string // the text, sent back with "Confirm import"
+}
+
+func (a *app) importPage(w http.ResponseWriter, r *http.Request) {
+	a.render(w, http.StatusOK, "import.html", importView{
+		DateFormats: importDateFormats,
+		DateLayout:  importDateFormats[0].Layout,
+	})
+}
+
+// importCSV handles both buttons on the import page:
+//   - "Check file" (confirm is empty): read, check and preview, save nothing
+//   - "Confirm import" (confirm=1): the same, but really save
+func (a *app) importCSV(w http.ResponseWriter, r *http.Request) {
+	// MaxBytesReader stops reading if the client sends more than the limit,
+	// so a huge upload can't fill the memory.
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
+
+	// File uploads use "multipart" encoding. The Confirm button sends a
+	// normal form instead, which gives ErrNotMultipart; that's fine.
+	if err := r.ParseMultipartForm(maxUploadBytes); err != nil && !errors.Is(err, http.ErrNotMultipart) {
+		http.Error(w, "The upload is too big or broken (max 5 MB).", http.StatusBadRequest)
+		return
+	}
+
+	view := importView{
+		DateFormats: importDateFormats,
+		DateLayout:  r.FormValue("date_format"),
+	}
+	if !validDateLayout(view.DateLayout) {
+		http.Error(w, "unknown date format", http.StatusBadRequest)
+		return
+	}
+
+	text, err := uploadedText(r)
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+	if strings.TrimSpace(text) == "" {
+		view.Problems = []importProblem{{Message: "Choose a file or paste some rows first."}}
+		a.render(w, http.StatusUnprocessableEntity, "import-result", view)
+		return
+	}
+
+	rows, problems := parseImport(text, view.DateLayout)
+	if len(problems) > 0 {
+		view.Problems = problems
+		a.render(w, http.StatusUnprocessableEntity, "import-result", view)
+		return
+	}
+
+	confirm := r.FormValue("confirm") == "1"
+	result, err := a.store.ImportEntries(rows, !confirm) // !confirm = dry run
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+
+	view.Result = result
+	view.Done = confirm
+	view.RowCount = len(rows)
+	view.CSV = text
+	// rows[:n] is a SLICE EXPRESSION: the first n items (Python: rows[:n]).
+	// min() is built in since Go 1.21.
+	view.Preview = rows[:min(len(rows), 10)]
+	a.render(w, http.StatusOK, "import-result", view)
+}
+
+// uploadedText returns the uploaded file's text, or else the pasted text.
+func uploadedText(r *http.Request) (string, error) {
+	file, _, err := r.FormFile("file")
+	if errors.Is(err, http.ErrMissingFile) || errors.Is(err, http.ErrNotMultipart) {
+		return r.FormValue("csv"), nil // nothing uploaded: use the textarea
+	}
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+
+	// io.ReadAll reads everything from an io.Reader. io.Reader is one of
+	// Go's most used interfaces: files, network connections, strings and
+	// uploads all have a Read method, so the same code works for all of them.
+	data, err := io.ReadAll(file)
+	if err != nil {
+		return "", err
+	}
+	if len(data) == 0 {
+		return r.FormValue("csv"), nil // an empty file was chosen
+	}
+	return string(data), nil // []byte -> string conversion
+}
+
+// importExample sends a small example CSV file to download.
+func (a *app) importExample(w http.ResponseWriter, r *http.Request) {
+	// Content-Disposition: attachment makes the browser download it
+	// instead of showing it.
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="worklog-example.csv"`)
+
+	// csv.Writer handles quoting for us: a description containing a comma
+	// or a quote is written correctly.
+	cw := csv.NewWriter(w)
+	err := cw.WriteAll([][]string{
+		{"date", "person", "hours", "category", "description"},
+		{"2026-09-01", "Humberto", "1", "Meeting", "Sprint planning"},
+		{"2026-09-01", "Humberto", "5.5", "Development", "Invoice export, part 1"},
+		{"2026-09-02", "Ana", "2", "Support", `Customer call about "late invoices"`},
+	})
+	// WriteAll also flushes. If it fails, the response has already started,
+	// so we can only log the problem.
+	if err != nil {
+		log.Printf("write example csv: %v", err)
 	}
 }

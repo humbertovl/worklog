@@ -377,3 +377,118 @@ func (s *Store) EntryCounts() (map[int]int, error) {
 	}
 	return counts, rows.Err()
 }
+
+// --- Step 5: import -------------------------------------------------------
+
+// ImportResult says what an import did (or, in a dry run, would do).
+type ImportResult struct {
+	Imported   int      // entries added
+	Skipped    int      // entries that were already in the database
+	NewPeople  []string // people that didn't exist yet and were created
+	TotalHours float64  // hours of the imported entries
+}
+
+// ImportEntries saves many rows at once, all inside one TRANSACTION:
+// either every row is saved, or (if anything fails) none is.
+//
+// People are matched by name, ignoring upper/lower case ("ana" = "Ana").
+// Unknown names become new profiles.
+//
+// A row is skipped if the same person already has an entry with the same
+// date, hours and description from BEFORE this import, so importing the
+// same file twice doesn't double your hours. Repeated lines inside the
+// file are all kept (two identical 1h meetings on one day can be real).
+//
+// With dryRun=true it does all the work and then ROLLS BACK (undoes)
+// the transaction, so the result is an exact preview and nothing changes.
+func (s *Store) ImportEntries(rows []ImportRow, dryRun bool) (ImportResult, error) {
+	var result ImportResult
+
+	// Begin starts a transaction. From here on, every query goes through
+	// tx, not s.db. (Important here: the store allows only one connection,
+	// so an s.db call while tx is open would wait forever.)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return result, err
+	}
+	// If we return early because of an error, or for a dry run, this undoes
+	// everything. After a successful Commit, Rollback does nothing.
+	defer tx.Rollback()
+
+	// Entries with an id up to this one existed before the import.
+	var lastExistingID int
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM entries`).Scan(&lastExistingID); err != nil {
+		return result, err
+	}
+
+	// Load existing people: lower-case name -> id.
+	ids := make(map[string]int)
+	profileRows, err := tx.Query(`SELECT id, name FROM profiles`)
+	if err != nil {
+		return result, err
+	}
+	for profileRows.Next() {
+		var id int
+		var name string
+		if err := profileRows.Scan(&id, &name); err != nil {
+			profileRows.Close()
+			return result, err
+		}
+		ids[strings.ToLower(name)] = id
+	}
+	profileRows.Close()
+	if err := profileRows.Err(); err != nil {
+		return result, err
+	}
+
+	for _, row := range rows {
+		key := strings.ToLower(row.Person)
+		profileID, known := ids[key]
+		if !known {
+			res, err := tx.Exec(`INSERT INTO profiles (name) VALUES (?)`, row.Person)
+			if err != nil {
+				return result, fmt.Errorf("line %d: add person %q: %w", row.Line, row.Person, err)
+			}
+			id, err := res.LastInsertId()
+			if err != nil {
+				return result, err
+			}
+			profileID = int(id)
+			ids[key] = profileID
+			result.NewPeople = append(result.NewPeople, row.Person)
+		}
+
+		date := row.Date.Format(dateLayout)
+		var existing int
+		err := tx.QueryRow(
+			`SELECT COUNT(*) FROM entries
+			  WHERE id <= ? AND profile_id = ? AND date = ? AND hours = ? AND description = ?`,
+			lastExistingID, profileID, date, row.Hours, row.Description,
+		).Scan(&existing)
+		if err != nil {
+			return result, err
+		}
+		if existing > 0 {
+			result.Skipped++
+			continue // skip to the next row
+		}
+
+		_, err = tx.Exec(
+			`INSERT INTO entries (profile_id, date, hours, category, description) VALUES (?, ?, ?, ?, ?)`,
+			profileID, date, row.Hours, row.Category, row.Description,
+		)
+		if err != nil {
+			return result, fmt.Errorf("line %d: %w", row.Line, err)
+		}
+		result.Imported++
+		result.TotalHours += row.Hours
+	}
+
+	if dryRun {
+		return result, nil // the deferred Rollback undoes everything
+	}
+	if err := tx.Commit(); err != nil {
+		return result, fmt.Errorf("save import: %w", err)
+	}
+	return result, nil
+}
