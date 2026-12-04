@@ -1,0 +1,55 @@
+{{/*
+  Shared pieces used by every page. {{define "name"}} creates a named
+  template; pages use it with {{template "name" data}}.
+*/}}
+
+{{define "header"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{.}} · Worklog</title>
+  <!-- Served from our own ./static folder, so no CDN or internet is needed. -->
+  <link rel="stylesheet" href="/static/pico-2.1.1.min.css">
+  <link rel="stylesheet" href="/static/app.css">
+  <!--
+    By default HTMX ignores error responses (4xx/5xx). We send status 422
+    when a form has mistakes and want HTMX to show that answer (the form
+    with the error messages), so this config says "swap 422 too".
+  -->
+  <meta name="htmx-config" content='{"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"422","swap":true},{"code":"[45]..","swap":false,"error":true}]}'>
+  <script src="/static/htmx-2.0.11.min.js"></script>
+</head>
+<body>
+<header class="container">
+  <nav>
+    <ul><li><strong>Worklog</strong></li></ul>
+    <ul>
+      <li><a href="/">Entries</a></li>
+      <li><a href="/profiles">People</a></li>
+    </ul>
+  </nav>
+</header>
+<main class="container">
+{{end}}
+
+{{define "footer"}}
+</main>
+<script>
+  // If the server answers with a real error (500) or can't be reached,
+  // HTMX would otherwise do nothing; tell the user instead.
+  document.body.addEventListener("htmx:responseError", function () {
+    alert("Something went wrong. Check the terminal where the app is running.");
+  });
+  document.body.addEventListener("htmx:sendError", function () {
+    alert("Can't reach the worklog server. Is it still running?");
+  });
+</script>
+</body>
+</html>
+{{end}}
+
+{{/* A list of error messages, used by the forms. "." is a []string. */}}
+{{define "form-errors"}}
+  {{if .}}<p class="error" role="alert">{{range .}}{{.}}<br>{{end}}</p>{{end}}
+{{end}}

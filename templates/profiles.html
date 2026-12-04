@@ -1,0 +1,50 @@
+{{template "header" "People"}}
+
+<h1>People</h1>
+<p>Everyone whose work you log: you and your team members.</p>
+
+{{template "profiles-section" .}}
+
+{{template "footer"}}
+
+{{/* ---- Everything below the heading. Every button on this page swaps
+         this whole section. Data: profilesView ---- */}}
+{{define "profiles-section"}}
+<section id="profiles-section">
+  {{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+
+  <form hx-post="/profiles" hx-target="#profiles-section" hx-swap="outerHTML">
+    <fieldset role="group">
+      <input name="name" value="{{.NewName}}" placeholder="Name, e.g. Ana" aria-label="Name" required autofocus>
+      <button type="submit">Add person</button>
+    </fieldset>
+  </form>
+
+  <table>
+    <thead>
+      <tr><th>Name</th><th>Entries</th><th></th></tr>
+    </thead>
+    <tbody>
+      {{range .Profiles}}
+      <tr>
+        <td><input name="name" value="{{.Name}}" aria-label="Name of {{.Name}}"></td>
+        <td><a href="/?profile={{.ID}}">{{.Entries}}</a></td>
+        <td class="actions">
+          <button class="outline secondary"
+                  hx-put="/profiles/{{.ID}}" hx-include="closest tr"
+                  hx-target="#profiles-section" hx-swap="outerHTML">Rename</button>
+          {{/* People with entries can't be deleted; the server checks too. */}}
+          <button class="outline contrast"
+                  hx-delete="/profiles/{{.ID}}"
+                  hx-target="#profiles-section" hx-swap="outerHTML"
+                  hx-confirm="Delete {{.Name}}?"
+                  {{if .Entries}}disabled title="Delete their entries first"{{end}}>Delete</button>
+        </td>
+      </tr>
+      {{else}}
+      <tr><td colspan="3">No people yet. Start by adding yourself!</td></tr>
+      {{end}}
+    </tbody>
+  </table>
+</section>
+{{end}}

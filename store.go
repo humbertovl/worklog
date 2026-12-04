@@ -8,7 +8,9 @@ package main
 
 import (
 	"database/sql" // Go's standard database interface (like Python's DB-API)
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	// The "_" is a BLANK import: we never call this package by name.
@@ -17,6 +19,15 @@ import (
 	// so it doesn't need a C compiler (unlike Python's sqlite3, which is
 	// a C library bundled with Python).
 	_ "modernc.org/sqlite"
+)
+
+// Step 4: "sentinel" errors. These are fixed error values that callers can
+// check for with errors.Is(err, ErrNotFound), the way you'd write
+// `except NotFoundError:` in Python. The Err prefix is a Go convention.
+var (
+	ErrNotFound          = errors.New("not found")
+	ErrDuplicateName     = errors.New("a profile with that name already exists")
+	ErrProfileHasEntries = errors.New("profile still has entries")
 )
 
 // dateLayout is how dates are stored in the database: "2026-11-28".
@@ -90,6 +101,9 @@ func (s *Store) AddProfile(name string) (Profile, error) {
 	// The ? are placeholders. The driver fills them in safely, which
 	// prevents SQL injection. NEVER build SQL with fmt.Sprintf or +.
 	res, err := s.db.Exec(`INSERT INTO profiles (name) VALUES (?)`, name)
+	if isUniqueViolation(err) {
+		return Profile{}, ErrDuplicateName
+	}
 	if err != nil {
 		// Profile{} is an empty Profile (all zero values). We must return
 		// SOMETHING for the first value, even when there's an error.
@@ -169,11 +183,14 @@ func (s *Store) AddEntry(e Entry) (Entry, error) {
 	return e, nil
 }
 
+// entryColumns lists the columns in the order scanEntry expects them.
+const entryColumns = `id, profile_id, date, hours, category, description`
+
 // Entries returns entries newest first. Same-day entries keep the order
 // they were added. If profileID is 0 it returns everyone's entries,
 // otherwise only that person's.
 func (s *Store) Entries(profileID int) ([]Entry, error) {
-	query := `SELECT id, profile_id, date, hours, category, description FROM entries`
+	query := `SELECT ` + entryColumns + ` FROM entries`
 	// args is a slice of "any" values: the values for the ? placeholders.
 	// `any` means "a value of any type" (like an untyped Python variable).
 	var args []any
@@ -192,18 +209,171 @@ func (s *Store) Entries(profileID int) ([]Entry, error) {
 
 	var entries []Entry
 	for rows.Next() {
-		var e Entry
-		var date string // the database stores the date as text
-		if err := rows.Scan(&e.ID, &e.ProfileID, &date, &e.Hours, &e.Category, &e.Description); err != nil {
-			return nil, err
-		}
-		// time.Parse turns "2026-11-28" back into a time.Time.
-		// Python: datetime.strptime(date, "%Y-%m-%d")
-		e.Date, err = time.Parse(dateLayout, date)
+		e, err := scanEntry(rows)
 		if err != nil {
-			return nil, fmt.Errorf("entry %d has a bad date %q: %w", e.ID, date, err)
+			return nil, err
 		}
 		entries = append(entries, e)
 	}
 	return entries, rows.Err()
+}
+
+// --- Step 4 additions -----------------------------------------------------
+
+// scanner is an INTERFACE: it describes what a type can DO, not what it is.
+// Any type with a method `Scan(dest ...any) error` counts as a scanner.
+// Both *sql.Row (one row) and *sql.Rows (many rows) have that method, so
+// scanEntry works with either. Types never declare "I implement scanner";
+// Go checks it automatically. (Python calls this "duck typing", but Go
+// checks it when compiling instead of when running.)
+type scanner interface {
+	Scan(dest ...any) error
+}
+
+// scanEntry reads one row (in entryColumns order) into an Entry.
+func scanEntry(row scanner) (Entry, error) {
+	var e Entry
+	var date string // the database stores the date as text
+	if err := row.Scan(&e.ID, &e.ProfileID, &date, &e.Hours, &e.Category, &e.Description); err != nil {
+		return Entry{}, err
+	}
+	// time.Parse turns "2026-11-28" back into a time.Time.
+	// Python: datetime.strptime(date, "%Y-%m-%d")
+	d, err := time.Parse(dateLayout, date)
+	if err != nil {
+		return Entry{}, fmt.Errorf("entry %d has a bad date %q: %w", e.ID, date, err)
+	}
+	e.Date = d
+	return e, nil
+}
+
+// GetEntry returns one entry, or ErrNotFound.
+func (s *Store) GetEntry(id int) (Entry, error) {
+	row := s.db.QueryRow(`SELECT `+entryColumns+` FROM entries WHERE id = ?`, id)
+	e, err := scanEntry(row)
+	// errors.Is checks whether err IS (or wraps) a specific error.
+	// database/sql returns sql.ErrNoRows when a QueryRow finds nothing;
+	// we translate it into our own ErrNotFound.
+	if errors.Is(err, sql.ErrNoRows) {
+		return Entry{}, ErrNotFound
+	}
+	return e, err
+}
+
+// UpdateEntry saves changes to an existing entry (found by e.ID).
+func (s *Store) UpdateEntry(e Entry) error {
+	res, err := s.db.Exec(
+		`UPDATE entries
+		    SET profile_id = ?, date = ?, hours = ?, category = ?, description = ?
+		  WHERE id = ?`,
+		e.ProfileID, e.Date.Format(dateLayout), e.Hours, e.Category, e.Description, e.ID,
+	)
+	if err != nil {
+		return fmt.Errorf("update entry %d: %w", e.ID, err)
+	}
+	return mustAffectOne(res)
+}
+
+// DeleteEntry removes an entry.
+func (s *Store) DeleteEntry(id int) error {
+	res, err := s.db.Exec(`DELETE FROM entries WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("delete entry %d: %w", id, err)
+	}
+	return mustAffectOne(res)
+}
+
+// Categories returns every category used so far, alphabetically.
+// The add form uses it to suggest categories as you type.
+func (s *Store) Categories() ([]string, error) {
+	rows, err := s.db.Query(
+		`SELECT DISTINCT category FROM entries WHERE category <> '' ORDER BY category COLLATE NOCASE`)
+	if err != nil {
+		return nil, fmt.Errorf("list categories: %w", err)
+	}
+	defer rows.Close()
+
+	var categories []string
+	for rows.Next() {
+		var c string
+		if err := rows.Scan(&c); err != nil {
+			return nil, err
+		}
+		categories = append(categories, c)
+	}
+	return categories, rows.Err()
+}
+
+// RenameProfile changes a person's name.
+func (s *Store) RenameProfile(id int, name string) error {
+	res, err := s.db.Exec(`UPDATE profiles SET name = ? WHERE id = ?`, name, id)
+	if isUniqueViolation(err) {
+		return ErrDuplicateName
+	}
+	if err != nil {
+		return fmt.Errorf("rename profile %d: %w", id, err)
+	}
+	return mustAffectOne(res)
+}
+
+// DeleteProfile removes a person. It refuses while they still have entries,
+// so you can't lose logged work by accident.
+func (s *Store) DeleteProfile(id int) error {
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM entries WHERE profile_id = ?`, id).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		// %w wraps our sentinel error, so errors.Is(err, ErrProfileHasEntries)
+		// is still true, but the message also says how many entries.
+		return fmt.Errorf("%w (%d)", ErrProfileHasEntries, n)
+	}
+
+	res, err := s.db.Exec(`DELETE FROM profiles WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("delete profile %d: %w", id, err)
+	}
+	return mustAffectOne(res)
+}
+
+// mustAffectOne returns ErrNotFound if an UPDATE or DELETE matched no rows
+// (for example, someone deleted the entry in another browser tab).
+func mustAffectOne(res sql.Result) error {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// isUniqueViolation reports whether err came from a UNIQUE constraint,
+// e.g. adding a second profile called "Ana". Checking the message text is
+// the simplest way; the driver also has numeric error codes if you ever
+// need to be stricter.
+func isUniqueViolation(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")
+}
+
+// EntryCounts returns how many entries each profile has, e.g. {1: 12, 2: 3}.
+// Profiles with no entries are simply missing from the map; reading a
+// missing key gives 0, which is exactly the right answer.
+func (s *Store) EntryCounts() (map[int]int, error) {
+	rows, err := s.db.Query(`SELECT profile_id, COUNT(*) FROM entries GROUP BY profile_id`)
+	if err != nil {
+		return nil, fmt.Errorf("count entries: %w", err)
+	}
+	defer rows.Close()
+
+	counts := make(map[int]int)
+	for rows.Next() {
+		var id, n int
+		if err := rows.Scan(&id, &n); err != nil {
+			return nil, err
+		}
+		counts[id] = n
+	}
+	return counts, rows.Err()
 }

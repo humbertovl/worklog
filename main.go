@@ -1,13 +1,12 @@
 // The program's entry point.
 //
 // "package main" + func main() = a program you can run.
-// The other files (models.go, store.go, handlers.go, seed.go) are also
-// "package main", so everything they define can be used here directly.
+// The other files (models.go, store.go, forms.go, handlers.go, seed.go)
+// are also "package main", so everything they define can be used here.
 package main
 
 import (
 	"flag" // command-line options, like Python's argparse
-	"html/template"
 	"log"
 	"net/http"
 )
@@ -36,14 +35,11 @@ func main() {
 		}
 	}
 
-	// template.Must stops the program right away if a template has a
-	// syntax error, which is better than finding out on the first request.
-	tmpl := template.Must(template.ParseGlob("templates/*.html"))
-
-	a := &app{store: store, tmpl: tmpl}
-
-	http.HandleFunc("GET /{$}", a.home)
+	a, err := newApp(store, "templates/*.html")
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	log.Printf("Worklog running at http://localhost%s (database: %s)", *addr, *dbPath)
-	log.Fatal(http.ListenAndServe(*addr, nil))
+	log.Fatal(http.ListenAndServe(*addr, a.routes()))
 }

@@ -8,6 +8,7 @@
 package main
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -133,5 +134,74 @@ func TestDataSurvivesRestart(t *testing.T) {
 	}
 	if len(entries) != 1 || !entries[0].Date.Equal(date("2026-11-01")) {
 		t.Fatalf("after reopening got %+v, want 1 entry on 2026-11-01", entries)
+	}
+}
+
+// --- Step 4 ---------------------------------------------------------------
+
+func TestUpdateAndDeleteEntry(t *testing.T) {
+	s := newTestStore(t)
+	p, err := s.AddProfile("Ana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := s.AddEntry(Entry{ProfileID: p.ID, Date: date("2026-11-01"), Hours: 1, Description: "before"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	e.Description = "after"
+	e.Hours = 2.5
+	if err := s.UpdateEntry(e); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetEntry(e.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Description != "after" || got.Hours != 2.5 {
+		t.Errorf("after update got %+v", got)
+	}
+
+	if err := s.DeleteEntry(e.ID); err != nil {
+		t.Fatal(err)
+	}
+	// errors.Is works on our sentinel errors.
+	if _, err := s.GetEntry(e.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("GetEntry after delete: got err %v, want ErrNotFound", err)
+	}
+	if err := s.DeleteEntry(e.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("deleting twice: got err %v, want ErrNotFound", err)
+	}
+}
+
+func TestProfileRenameAndDelete(t *testing.T) {
+	s := newTestStore(t)
+	ana, _ := s.AddProfile("Ana")
+	luis, _ := s.AddProfile("Luis")
+
+	if err := s.RenameProfile(ana.ID, "Luis"); !errors.Is(err, ErrDuplicateName) {
+		t.Errorf("rename to an existing name: got %v, want ErrDuplicateName", err)
+	}
+	if err := s.RenameProfile(ana.ID, "Ana María"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.AddEntry(Entry{ProfileID: luis.ID, Date: date("2026-11-01"), Hours: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteProfile(luis.ID); !errors.Is(err, ErrProfileHasEntries) {
+		t.Errorf("delete profile with entries: got %v, want ErrProfileHasEntries", err)
+	}
+	if err := s.DeleteProfile(ana.ID); err != nil {
+		t.Errorf("delete profile without entries: %v", err)
+	}
+
+	counts, err := s.EntryCounts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts[luis.ID] != 1 || counts[ana.ID] != 0 {
+		t.Errorf("EntryCounts = %v", counts)
 	}
 }
