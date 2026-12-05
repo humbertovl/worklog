@@ -35,3 +35,49 @@ td {
 #profiles-section td input {
   margin: 0;
 }
+
+/* --- Step 6: summary page --- */
+
+/* Numbers line up on the right, like in a spreadsheet */
+.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.buttons {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.buttons > * {
+  width: auto;
+  margin: 0;
+}
+
+table.details {
+  font-size: 0.9rem;
+}
+
+/* Printing (the Print button, or Ctrl+P): hide the menu and the form,
+   use black on white and smaller text so the tables fit on paper. */
+@media print {
+  header,
+  .no-print {
+    display: none !important;
+  }
+  :root {
+    --pico-background-color: #fff;
+    --pico-color: #000;
+    font-size: 11pt;
+  }
+  main.container {
+    max-width: none;
+    padding: 0;
+  }
+  table {
+    font-size: 9pt;
+  }
+  th, td {
+    padding: 0.15rem 0.4rem;
+  }
+}

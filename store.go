@@ -492,3 +492,33 @@ func (s *Store) ImportEntries(rows []ImportRow, dryRun bool) (ImportResult, erro
 	}
 	return result, nil
 }
+
+// --- Step 6: summary --------------------------------------------------------
+
+// EntriesBetween returns everyone's entries from `from` to `to` (both
+// included), oldest first.
+//
+// Dates are stored as "2006-01-02" text, and text in that format sorts in
+// the same order as the dates, so plain >= and <= work.
+func (s *Store) EntriesBetween(from, to time.Time) ([]Entry, error) {
+	rows, err := s.db.Query(
+		`SELECT `+entryColumns+` FROM entries
+		  WHERE date >= ? AND date <= ?
+		  ORDER BY date, id`,
+		from.Format(dateLayout), to.Format(dateLayout),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list entries between: %w", err)
+	}
+	defer rows.Close()
+
+	var entries []Entry
+	for rows.Next() {
+		e, err := scanEntry(rows)
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, e)
+	}
+	return entries, rows.Err()
+}

@@ -1,0 +1,150 @@
+{{template "header" "Summary"}}
+
+<hgroup>
+  <h1>Work summary</h1>
+  <p>{{.S.From.Format "Jan 2, 2006"}} – {{.S.To.Format "Jan 2, 2006"}}</p>
+</hgroup>
+
+{{/* A plain GET form: the choices end up in the URL (/summary?from=...),
+     so you can bookmark a report or send the link. No HTMX needed here. */}}
+<form method="get" action="/summary" class="no-print">
+  <div class="grid">
+    <label>From
+      <input type="date" name="from" value="{{.From}}" required>
+    </label>
+    <label>To
+      <input type="date" name="to" value="{{.To}}" required>
+    </label>
+    <label>Group by
+      <select name="by">
+        <option value="month" {{if eq .By "month"}}selected{{end}}>Month</option>
+        <option value="week" {{if eq .By "week"}}selected{{end}}>Week</option>
+      </select>
+    </label>
+  </div>
+  <label>
+    <input type="checkbox" name="details" value="1" {{if .Details}}checked{{end}}>
+    Show the activities of each period
+  </label>
+  <div class="buttons">
+    <button type="submit">Update</button>
+    <button type="button" class="secondary" onclick="window.print()">Print</button>
+    <a role="button" class="outline" href="/summary/entries.csv?from={{.From}}&to={{.To}}">Download CSV</a>
+  </div>
+</form>
+
+{{if .Error}}
+  <p class="error" role="alert">{{.Error}}</p>
+{{else if not .S.People}}
+  <article>No entries between these dates.</article>
+{{else}}
+
+  {{/* ---- Overview ---- */}}
+  <section>
+    <h2>Overview</h2>
+    <p>
+      <strong>{{hours .S.Total}} hours</strong> in {{.S.EntryCount}} entries,
+      by {{len .S.People}} {{if eq (len .S.People) 1}}person{{else}}people{{end}}.
+    </p>
+    <table>
+      <thead><tr><th>Person</th><th class="num">Hours</th><th class="num">Share</th></tr></thead>
+      <tbody>
+        {{range $i, $p := .S.People}}
+          {{/* index $.S.PersonHrs $i = PersonHrs[i], the hours lined up with this person */}}
+          {{$h := index $.S.PersonHrs $i}}
+          <tr><td>{{$p.Name}}</td><td class="num">{{hours $h}}</td><td class="num">{{percent $h $.S.Total}}</td></tr>
+        {{end}}
+      </tbody>
+      <tfoot><tr><th>Team total</th><th class="num">{{hours .S.Total}}</th><th class="num">100%</th></tr></tfoot>
+    </table>
+  </section>
+
+  {{/* ---- By week or month ---- */}}
+  <section>
+    <h2>Hours by {{.By}}</h2>
+    <div class="overflow-auto">
+      <table class="striped">
+        <thead>
+          <tr>
+            <th>{{if eq .By "week"}}Week{{else}}Month{{end}}</th>
+            {{range .S.People}}<th class="num">{{.Name}}</th>{{end}}
+            <th class="num">Total</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .S.Periods}}
+            <tr>
+              <td>{{.Label}}</td>
+              {{range .Hours}}<td class="num">{{hoursOrDash .}}</td>{{end}}
+              <td class="num"><strong>{{hoursOrDash .Total}}</strong></td>
+            </tr>
+          {{end}}
+        </tbody>
+        <tfoot>
+          <tr>
+            <th>Total</th>
+            {{range .S.PersonHrs}}<th class="num">{{hours .}}</th>{{end}}
+            <th class="num">{{hours .S.Total}}</th>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+  </section>
+
+  {{/* ---- By category ---- */}}
+  <section>
+    <h2>Hours by category</h2>
+    <div class="overflow-auto">
+      <table class="striped">
+        <thead>
+          <tr>
+            <th>Category</th>
+            {{range .S.People}}<th class="num">{{.Name}}</th>{{end}}
+            <th class="num">Total</th>
+            <th class="num">Share</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .S.Categories}}
+            <tr>
+              <td>{{.Name}}</td>
+              {{range .Hours}}<td class="num">{{hoursOrDash .}}</td>{{end}}
+              <td class="num"><strong>{{hours .Total}}</strong></td>
+              <td class="num">{{percent .Total $.S.Total}}</td>
+            </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  {{/* ---- Activities ---- */}}
+  {{if .Details}}
+    <section>
+      <h2>Activities</h2>
+      {{range .S.Periods}}
+        {{if .Entries}}
+          <h3>{{.Label}} <small>· {{hours .Total}} h</small></h3>
+          <table class="details">
+            <thead>
+              <tr><th>Date</th><th>Person</th><th>Category</th><th class="num">Hours</th><th>Description</th></tr>
+            </thead>
+            <tbody>
+              {{range .Entries}}
+                <tr>
+                  <td>{{.Date.Format "Mon Jan 2"}}</td>
+                  <td>{{.ProfileName}}</td>
+                  <td>{{.Category}}</td>
+                  <td class="num">{{hours .Hours}}</td>
+                  <td>{{.Description}}</td>
+                </tr>
+              {{end}}
+            </tbody>
+          </table>
+        {{end}}
+      {{end}}
+    </section>
+  {{end}}
+{{end}}
+
+{{template "footer"}}

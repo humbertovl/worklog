@@ -31,7 +31,9 @@ type app struct {
 func newApp(store *Store, templateGlob string) (*app, error) {
 	// A FuncMap adds our own functions to templates: {{hours .Hours}}.
 	funcs := template.FuncMap{
-		"hours": formatHours,
+		"hours":       formatHours,
+		"hoursOrDash": hoursOrDash,
+		"percent":     percent,
 	}
 	tmpl, err := template.New("").Funcs(funcs).ParseGlob(templateGlob)
 	if err != nil {
@@ -70,6 +72,9 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("GET /import", a.importPage)
 	mux.HandleFunc("POST /import", a.importCSV)
 	mux.HandleFunc("GET /import/example.csv", a.importExample)
+
+	mux.HandleFunc("GET /summary", a.summaryPage)
+	mux.HandleFunc("GET /summary/entries.csv", a.summaryCSV)
 
 	return mux
 }
@@ -656,4 +661,150 @@ func (a *app) importExample(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("write example csv: %v", err)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Summary (step 6)
+// ---------------------------------------------------------------------------
+
+// maxSummaryDays keeps the date range sensible (and the page fast).
+const maxSummaryDays = 3 * 366
+
+// summaryPage is the data for templates/summary.html.
+type summaryPage struct {
+	S       Summary
+	From    string // the dates as typed in the form, "2006-01-02"
+	To      string
+	By      string
+	Details bool
+	Error   string
+}
+
+// summaryParams reads ?from=...&to=...&by=... from the URL.
+// Missing values get defaults: from the 1st of the month 3 months ago,
+// until today, grouped by month. problem is "" when everything is fine.
+func summaryParams(r *http.Request) (from, to time.Time, by, problem string) {
+	q := r.URL.Query()
+	now := time.Now()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+
+	// time.Date is fine with "month - 3" going below January: it rolls
+	// back into the previous year by itself (month 0 = December before).
+	from = time.Date(today.Year(), today.Month()-3, 1, 0, 0, 0, 0, time.UTC)
+	to = today
+	by = byMonth
+
+	if v := q.Get("from"); v != "" {
+		d, err := time.Parse(dateLayout, v)
+		if err != nil {
+			return from, to, by, "The start date isn't a valid date."
+		}
+		from = d
+	}
+	if v := q.Get("to"); v != "" {
+		d, err := time.Parse(dateLayout, v)
+		if err != nil {
+			return from, to, by, "The end date isn't a valid date."
+		}
+		to = d
+	}
+	if v := q.Get("by"); v != "" {
+		by = v
+	}
+
+	switch {
+	case by != byWeek && by != byMonth:
+		return from, to, byMonth, "Group by must be week or month."
+	case from.After(to):
+		return from, to, by, "The start date is after the end date."
+	case to.Sub(from) > maxSummaryDays*24*time.Hour:
+		// to.Sub(from) is a time.Duration (nanoseconds). Multiplying by
+		// time.Hour turns our number of days into a Duration to compare.
+		return from, to, by, "Choose a range of 3 years or less."
+	}
+	return from, to, by, ""
+}
+
+func (a *app) summaryPage(w http.ResponseWriter, r *http.Request) {
+	from, to, by, problem := summaryParams(r)
+	page := summaryPage{
+		From:    from.Format(dateLayout),
+		To:      to.Format(dateLayout),
+		By:      by,
+		Details: r.URL.Query().Get("details") == "1",
+	}
+	if problem != "" {
+		page.Error = problem
+		a.render(w, http.StatusBadRequest, "summary.html", page)
+		return
+	}
+
+	entries, err := a.store.EntriesBetween(from, to)
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+	profiles, err := a.store.Profiles()
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+
+	page.S = buildSummary(entries, profiles, from, to, by)
+	a.render(w, http.StatusOK, "summary.html", page)
+}
+
+// summaryCSV downloads the entries in the range, in the same format the
+// import reads, so the file can also be used as a backup.
+func (a *app) summaryCSV(w http.ResponseWriter, r *http.Request) {
+	from, to, _, problem := summaryParams(r)
+	if problem != "" {
+		http.Error(w, problem, http.StatusBadRequest)
+		return
+	}
+	entries, err := a.store.EntriesBetween(from, to)
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+	names, err := a.store.ProfileNames()
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+
+	// Build all the rows first; only start sending once nothing can fail.
+	records := [][]string{{"date", "person", "hours", "category", "description"}}
+	for _, e := range entries {
+		records = append(records, []string{
+			e.Date.Format(dateLayout),
+			names[e.ProfileID],
+			formatHours(e.Hours),
+			e.Category,
+			e.Description,
+		})
+	}
+
+	filename := fmt.Sprintf("worklog-%s-to-%s.csv", from.Format(dateLayout), to.Format(dateLayout))
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	if err := csv.NewWriter(w).WriteAll(records); err != nil {
+		log.Printf("write summary csv: %v", err)
+	}
+}
+
+// hoursOrDash shows empty cells as "–" so the numbers stand out.
+func hoursOrDash(h float64) string {
+	if h == 0 {
+		return "–"
+	}
+	return formatHours(h)
+}
+
+// percent shows part as a percentage of total: percent(3, 12) = "25%".
+func percent(part, total float64) string {
+	if total == 0 {
+		return "–"
+	}
+	return fmt.Sprintf("%.0f%%", part/total*100) // %% prints a literal %
 }

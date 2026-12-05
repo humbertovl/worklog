@@ -649,3 +649,136 @@ text := string(data)                           // []byte -> string
    Where should it go: `parseImport` or `ImportEntries`? Why?
 4. Read `TestImportEntries` and explain to yourself why the preview and the
    real import give the same numbers.
+
+---
+
+## Step 6 — The summary for your boss
+
+**Files:** `summary.go` (new: the calculations), `summary_test.go` (new),
+`store.go` (`EntriesBetween`), `handlers.go` (summary handlers),
+`templates/summary.html` (new), `static/app.css` (number columns, print
+styles), `templates/layout.html` (menu link)
+
+### Use it
+Open **Summary**. By default it covers the 1st of the month 3 months ago
+until today, grouped by month. Choose dates and **Week** or **Month**, then
+**Update**.
+- **Overview:** total hours, and each person's hours and share.
+- **Hours by month or week:** one row per period, one column per person.
+  Periods with no hours are listed too, so gaps in the log are visible.
+- **Hours by category:** the same, per category, biggest first.
+- **Show the activities of each period:** adds the entries under each
+  period, for a detailed report.
+- **Print** (or Ctrl+P) hides the menu and the form. Choose "Save as PDF"
+  in the print dialog to get a PDF to email.
+- **Download CSV:** the entries in the range, in the same format the import
+  reads, so it doubles as a backup.
+
+The URL holds your choices (`/summary?from=2026-09-01&to=2026-11-30&by=week`),
+so you can bookmark a report.
+
+### Pure functions are easy to test
+`buildSummary(entries, profiles, from, to, by)` doesn't use the database or
+HTTP. Entries go in and a `Summary` comes out. So `TestBuildSummary` just
+builds a few `Entry` values by hand and checks the numbers, with no database
+and no server. When you can, put the "thinking" in pure functions and keep
+the database and HTTP code thin around them.
+
+### Working with dates
+```go
+d.Weekday()                  // time.Sunday (0) ... time.Saturday (6)
+d.AddDate(0, 0, -3)          // 3 days earlier (years, months, days)
+d.AddDate(0, 1, 0)           // next month
+year, week := d.ISOWeek()    // ISO week number; weeks start on Monday
+time.Date(2026, 12-3, 1, ...)  // month 9; and month 0 or -2 roll back into the previous year
+a.After(b), a.Before(b), a.Equal(b)   // compare: don't use == on time.Time
+to.Sub(from)                 // a time.Duration (to - from)
+```
+- **Monday-based weeks:** `(int(d.Weekday()) + 6) % 7` is "days since
+  Monday". Sunday gives 6, so a Sunday belongs to the week that started six
+  days earlier.
+- **Careful with `AddDate(0, 1, 0)`** on the 31st: January 31 + 1 month =
+  March 3, because Go rolls February 31 over. The code only adds months to
+  the **1st** of a month, where that can't happen.
+- **Don't use `time.Time` as a map key.** Two values for the same moment can
+  differ inside (time zone, a hidden clock reading), so they'd be different
+  keys. The code uses the date **text** (`"2026-09-01"`) as the key.
+
+### Lined-up slices for tables
+A table with one column per person is easiest to render when each row
+holds a slice in the same order as the header:
+```go
+People: [Ana, Carlos, Humberto]
+Row:    Hours: [4, 0, 1.5]
+```
+The template loops over `People` for the header and over `.Hours` for each
+row, and the columns line up. `column[profileID]` (a map) says which
+position belongs to whom while adding up.
+
+### Pointers into slices
+```go
+p := &s.Periods[i]   // a pointer to the row INSIDE the slice
+p.Total += e.Hours   // changes the real row
+```
+`row := s.Periods[i]` would give you a **copy**, and changes would be lost.
+This is the step 2 lesson about copies again, this time with slice items.
+`for _, row := range s.Periods` also gives copies.
+
+### Sorting with a tie-breaker
+```go
+sort.Slice(s.Categories, func(i, j int) bool {
+    if a.Total != b.Total {
+        return a.Total > b.Total   // biggest first
+    }
+    return a.Name < b.Name         // same total: alphabetical
+})
+```
+Without the tie-breaker, categories with equal hours could swap places
+between page loads, which looks like a bug in a report.
+
+### Plain GET forms
+The summary form uses `method="get"` and no HTMX. The browser puts the
+fields in the URL and loads the page. That's the right tool here, because
+the result is a whole page you want to bookmark, print and share. HTMX
+pays off for small changes inside a page, like steps 4 and 5.
+
+### Print styles
+```css
+@media print {
+  header, .no-print { display: none !important; }
+}
+```
+CSS inside `@media print` only applies when printing. `window.print()` (the
+Print button) opens the browser's print dialog.
+
+### Try it yourself (optional)
+1. Add a **Quarter** option to "Group by". Add a case to `periodStart`,
+   `nextPeriod` and `periodLabel` (hint: `(month-1)/3*3 + 1` is the
+   quarter's first month), and a test.
+2. Add a "Person" filter to the summary, so you can print one team
+   member's report.
+3. Show the average hours per working day for each person. Count the
+   weekdays in the range with a loop and `Weekday()`.
+4. Change the default range to "the 6 months starting today", for the
+   future-logging part of the request.
+
+---
+
+## Where to go from here
+
+You've built a complete web app in Go: HTTP routing, HTML templates,
+SQLite, forms, HTMX, file upload, CSV, transactions and tests. Some ideas
+for further practice, roughly from easy to harder:
+
+- **One-file program with `embed`:** add `//go:embed templates static` and
+  `embed.FS` so `templates/` and `static/` are built into the program. Then
+  `go build` gives one file that runs from any folder.
+- **Build for another OS:** `GOOS=windows GOARCH=amd64 go build` makes a
+  `worklog.exe` on Linux. Go cross-compiles with no extra tools.
+- **Packages:** move `store.go` into its own `store/` package and see what
+  has to become exported (capitalized).
+- **`context.Context`:** use `db.QueryContext(r.Context(), ...)` so queries
+  stop when the browser cancels a request.
+- **Graceful shutdown:** use `http.Server` and `signal.NotifyContext` so
+  Ctrl+C finishes running requests and closes the database cleanly.
+- **Logging:** try `log/slog` for structured logs.
